@@ -2309,6 +2309,242 @@ class TestJWT(unittest.TestCase):
                 check_claims={"iss": "test", "exp": None,
                               "string_claim": "test"})
 
+    def test_default_claims_explicit_iat_exp(self):
+        """Explicit iat/exp are preserved, missing claims use the clock."""
+        now = 1700000000
+        header = {'alg': 'HS256'}
+        defaults = {'iat': None, 'exp': None, 'nbf': None}
+        explicit = {'sub': 'explicit', 'iat': now - 1000,
+                    'exp': now + 1234}
+        with mock.patch('jwcrypto.jwt.time.time', return_value=now):
+            token = jwt.JWT(header=header, claims=explicit,
+                            default_claims=defaults)
+        claims = json_decode(token.claims)
+        self.assertEqual(claims['iat'], now - 1000)
+        self.assertEqual(claims['exp'], now + 1234)
+        # Only the omitted nbf claim is generated from the clock.
+        self.assertEqual(claims['nbf'], now)
+        # The default 600 second window does not replace exp given
+        # explicitly by the caller.
+        self.assertEqual(token.validity, 600)
+        self.assertNotEqual(claims['exp'] - claims['iat'], token.validity)
+
+        # Changing validity later cannot rewrite explicit values either.
+        with mock.patch('jwcrypto.jwt.time.time', return_value=now):
+            token.validity = 45
+            token.claims = explicit
+        claims = json_decode(token.claims)
+        self.assertEqual(claims['iat'], now - 1000)
+        self.assertEqual(claims['exp'], now + 1234)
+        self.assertEqual(claims['nbf'], now)
+
+    def test_default_claims_validity_only(self):
+        """The default time window is predictable from validity alone."""
+        now = 1700000000
+        header = {'alg': 'HS256'}
+        defaults = {'iat': None, 'exp': None, 'nbf': None}
+
+        # The default validity is ten minutes and drives exp from iat.
+        with mock.patch('jwcrypto.jwt.time.time', return_value=now):
+            token = jwt.JWT(header=header, claims={'sub': 'default'},
+                            default_claims=defaults)
+        claims = json_decode(token.claims)
+        self.assertEqual(token.validity, 600)
+        self.assertEqual(claims['iat'], now)
+        self.assertEqual(claims['nbf'], now)
+        self.assertEqual(claims['exp'], now + 600)
+        self.assertEqual(claims['exp'] - claims['iat'], token.validity)
+
+        # A validity configured before claims are assigned determines
+        # the exp of the next issuance.
+        with mock.patch('jwcrypto.jwt.time.time', return_value=now):
+            token = jwt.JWT(header=header, default_claims=defaults)
+            token.validity = 90
+            token.claims = {'sub': 'validity'}
+        claims = json_decode(token.claims)
+        self.assertEqual(token.validity, 90)
+        self.assertEqual(claims['iat'], now)
+        self.assertEqual(claims['exp'], now + 90)
+        self.assertEqual(claims['exp'] - claims['iat'], 90)
+
+        # Only exp needs to be declared; iat and nbf stay absent.
+        with mock.patch('jwcrypto.jwt.time.time', return_value=now):
+            token = jwt.JWT(header=header, default_claims={'exp': None})
+            token.validity = 42
+            token.claims = {'sub': 'exp-only'}
+        claims = json_decode(token.claims)
+        self.assertEqual(claims, {'sub': 'exp-only', 'exp': now + 42})
+
+        # A zero validity yields a zero-length window at the clock.
+        with mock.patch('jwcrypto.jwt.time.time', return_value=now):
+            token = jwt.JWT(header=header, default_claims={'exp': None})
+            token.validity = 0
+            token.claims = {'sub': 'zero'}
+        self.assertEqual(json_decode(token.claims)['exp'], now)
+
+    def test_default_claims_disabled(self):
+        """Callers can switch the generated time claims off."""
+        now = 1700000000
+        header = {'alg': 'HS256'}
+        explicit = {'sub': 'bare', 'iat': now - 10, 'exp': now + 10}
+
+        # No default claims at all: validity generates nothing.
+        for defaults in (None, {}):
+            with mock.patch('jwcrypto.jwt.time.time', return_value=now):
+                token = jwt.JWT(header=header, claims={'sub': 'bare'},
+                                default_claims=defaults)
+                token.validity = 250
+            claims = json_decode(token.claims)
+            self.assertEqual(claims, {'sub': 'bare'})
+            self.assertEqual(token.validity, 250)
+
+        # Omitting the time claims keeps unrelated defaults only.
+        with mock.patch('jwcrypto.jwt.time.time', return_value=now):
+            token = jwt.JWT(header=header, claims={'sub': 'svc'},
+                            default_claims={'iss': 'service'})
+            token.validity = 77
+        claims = json_decode(token.claims)
+        self.assertEqual(claims, {'iss': 'service', 'sub': 'svc'})
+        for name in ('iat', 'nbf', 'exp'):
+            self.assertNotIn(name, claims)
+
+        # Disabling defaults does not discard explicit time claims.
+        with mock.patch('jwcrypto.jwt.time.time', return_value=now):
+            token = jwt.JWT(header=header, claims=explicit,
+                            default_claims=None)
+        self.assertEqual(json_decode(token.claims), explicit)
+
+    def test_default_claims_override_combinations(self):
+        """Explicit claims win over both fixed and generated defaults."""
+        now = 1700000000
+        header = {'alg': 'HS256'}
+
+        # Claims override a fixed default value.
+        defaults = {'iss': 'service', 'sub': 'fixed-sub',
+                    'iat': 100, 'nbf': 50, 'exp': 4000}
+        with mock.patch('jwcrypto.jwt.time.time', return_value=now):
+            token = jwt.JWT(header=header,
+                            claims={'sub': 'explicit-sub', 'exp': 9000},
+                            default_claims=defaults)
+        self.assertEqual(json_decode(token.claims),
+                         {'iss': 'service', 'sub': 'explicit-sub',
+                          'iat': 100, 'nbf': 50, 'exp': 9000})
+
+        # Generated and fixed defaults coexist with an explicit exp.
+        defaults = {'iat': None, 'nbf': 25, 'exp': None}
+        with mock.patch('jwcrypto.jwt.time.time', return_value=now):
+            token = jwt.JWT(header=header,
+                            claims={'sub': 'mixed', 'exp': now + 999},
+                            default_claims=defaults)
+        self.assertEqual(json_decode(token.claims),
+                         {'sub': 'mixed', 'iat': now, 'nbf': 25,
+                          'exp': now + 999})
+
+        # An explicit iat does not move the generated exp: validity is
+        # an offset from the issuance clock, not from the iat claim.
+        with mock.patch('jwcrypto.jwt.time.time', return_value=now):
+            token = jwt.JWT(header=header,
+                            default_claims={'iat': None, 'exp': None})
+            token.validity = 120
+            token.claims = {'sub': 'iat-only', 'iat': now - 500}
+        claims = json_decode(token.claims)
+        self.assertEqual(claims['iat'], now - 500)
+        self.assertEqual(claims['exp'], now + 120)
+        self.assertEqual(claims['exp'] - claims['iat'], 620)
+
+        # A fixed default exp is not recomputed from validity.
+        with mock.patch('jwcrypto.jwt.time.time', return_value=now):
+            token = jwt.JWT(header=header, default_claims={'exp': 7000})
+            token.validity = 11
+            token.claims = {'sub': 'fixed-exp'}
+        self.assertEqual(json_decode(token.claims),
+                         {'sub': 'fixed-exp', 'exp': 7000})
+
+    def test_default_claims_consecutive_independent(self):
+        """Consecutive issuances keep their own final time windows."""
+        key = jwk.JWK.generate(kty='oct', size=256)
+        header = {'alg': 'HS256'}
+        defaults = {'iat': None, 'exp': None, 'nbf': None}
+        first_now = 1700000000
+        gap = 300
+
+        with mock.patch('jwcrypto.jwt.time.time', return_value=first_now):
+            first = jwt.JWT(header=header, default_claims=defaults)
+            first.validity = 120
+            first.claims = {'sub': 'first'}
+            first.make_signed_token(key)
+        with mock.patch('jwcrypto.jwt.time.time',
+                        return_value=first_now + gap):
+            second = jwt.JWT(header=header, default_claims=defaults)
+            second.validity = 300
+            second.claims = {'sub': 'second'}
+            second.make_signed_token(key)
+
+        first_claims = json_decode(first.claims)
+        second_claims = json_decode(second.claims)
+        self.assertEqual(first_claims,
+                         {'sub': 'first', 'iat': first_now,
+                          'nbf': first_now, 'exp': first_now + 120})
+        self.assertEqual(second_claims,
+                         {'sub': 'second', 'iat': first_now + gap,
+                          'nbf': first_now + gap,
+                          'exp': first_now + gap + 300})
+        self.assertEqual(first_claims['exp'] - first_claims['iat'], 120)
+        self.assertEqual(second_claims['exp'] - second_claims['iat'], 300)
+        self.assertNotEqual(first_claims['exp'], second_claims['exp'])
+
+        # The defaults mapping carries no state from one issue to the
+        # next; each object stores its own computed window.
+        self.assertEqual(defaults,
+                         {'iat': None, 'exp': None, 'nbf': None})
+
+        first_serialized = first.serialize()
+        with mock.patch('jwcrypto.jwt.time.time',
+                        return_value=first_now + 2 * gap):
+            second.validity = 60
+            second.claims = {'sub': 'second-again'}
+            second.make_signed_token(key)
+
+        second_again = json_decode(second.claims)
+        self.assertEqual(second_again['iat'], first_now + 2 * gap)
+        self.assertEqual(second_again['exp'] - second_again['iat'], 60)
+        self.assertEqual(first.validity, 120)
+        self.assertEqual(second.validity, 60)
+        self.assertEqual(json_decode(first.claims), first_claims)
+        self.assertEqual(first.serialize(), first_serialized)
+
+        # Serialized payloads match the final claims of each object.
+        first_payload = json_decode(base64url_decode(
+            first.serialize().split('.')[1]))
+        second_payload = json_decode(base64url_decode(
+            second.serialize().split('.')[1]))
+        self.assertEqual(first_payload, first_claims)
+        self.assertEqual(second_payload, second_again)
+
+        # Two issues at the same clock differ only by their validity.
+        with mock.patch('jwcrypto.jwt.time.time',
+                        return_value=first_now + 2 * gap):
+            short = jwt.JWT(header=header, default_claims=defaults)
+            short.validity = 30
+            short.claims = {'sub': 'short'}
+            long = jwt.JWT(header=header, default_claims=defaults)
+            long.validity = 90
+            long.claims = {'sub': 'long'}
+        short_claims = json_decode(short.claims)
+        long_claims = json_decode(long.claims)
+        self.assertEqual(short_claims['iat'], long_claims['iat'])
+        self.assertEqual(short_claims['nbf'], long_claims['nbf'])
+        self.assertEqual(short_claims['exp'], short_claims['iat'] + 30)
+        self.assertEqual(long_claims['exp'], long_claims['iat'] + 90)
+
+        short.validity = 5
+        with mock.patch('jwcrypto.jwt.time.time',
+                        return_value=first_now + 2 * gap):
+            short.claims = {'sub': 'short'}
+        self.assertEqual(json_decode(short.claims)['exp'],
+                         short_claims['iat'] + 5)
+        self.assertEqual(json_decode(long.claims), long_claims)
+
     def test_claims_typ(self):
         key = jwk.JWK().generate(kty='oct', alg='HS256')
         claims = '{"typ":"application/test"}'
