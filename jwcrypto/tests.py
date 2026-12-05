@@ -1992,6 +1992,176 @@ class TestJWE(unittest.TestCase):
         b.decrypt(key_pbes)
         self.assertEqual(b.payload, payload)
 
+    def test_json_jwe_two_temporary_recipients(self):
+        """Two temporary recipients decrypt one shared JSON JWE payload.
+
+        Per RFC 7516 JSON Serialization the ciphertext, IV and
+        authentication tag are shared top-level fields: they are
+        encrypted and authenticated once and reused by every recipient.
+        Each recipient only carries its own independently wrapped CEK.
+        This test proves the shared fields, the independence of the
+        wrapped keys and preserves every recipient's decrypted result.
+        """
+        business_payload = json_encode({
+            'order_id': 'ORD-2026-1205-00829',
+            'customer': 'Alice',
+            'amount_cents': 4250,
+            'currency': 'CNY',
+            'note': '两个临时接收者解密同一份业务载荷',
+        }).encode('utf-8')
+
+        # Two temporary recipients with freshly generated independent
+        # wrapping keys and distinct key ids.
+        recipients = [
+            {
+                'kid': 'temp-recipient-1',
+                'key': jwk.JWK.generate(kty='oct', size=128,
+                                        kid='temp-recipient-1'),
+            },
+            {
+                'kid': 'temp-recipient-2',
+                'key': jwk.JWK.generate(kty='oct', size=128,
+                                        kid='temp-recipient-2'),
+            },
+        ]
+
+        token_obj = jwe.JWE(
+            plaintext=business_payload,
+            protected={'alg': 'A128KW', 'enc': 'A128GCM'})
+        for recipient in recipients:
+            token_obj.add_recipient(
+                recipient['key'], header={'kid': recipient['kid']})
+
+        serialized = token_obj.serialize()
+        token = json_decode(serialized)
+
+        # The content encryption fields exist once, at the top level,
+        # and the two recipients only hold their wrapped keys/headers.
+        self.assertEqual(
+            sorted(token),
+            ['ciphertext', 'iv', 'protected', 'recipients', 'tag'])
+        self.assertEqual(len(token['recipients']), 2)
+        for recipient_token in token['recipients']:
+            self.assertEqual(sorted(recipient_token),
+                             ['encrypted_key', 'header'])
+            self.assertNotIn('ciphertext', recipient_token)
+            self.assertNotIn('tag', recipient_token)
+            self.assertNotIn('iv', recipient_token)
+
+        # The serialized shared fields are the exact bytes that were
+        # encrypted and authenticated by the sender.
+        self.assertEqual(
+            token_obj.objects['ciphertext'],
+            base64url_decode(token['ciphertext']))
+        self.assertEqual(
+            token_obj.objects['tag'],
+            base64url_decode(token['tag']))
+        self.assertEqual(
+            token_obj.objects['iv'],
+            base64url_decode(token['iv']))
+
+        # The wrapped keys are independent: different encoded strings
+        # and different raw bytes, even though they wrap one shared CEK.
+        wrapped_keys = [r['encrypted_key']
+                        for r in token['recipients']]
+        self.assertNotEqual(wrapped_keys[0], wrapped_keys[1])
+        self.assertNotEqual(
+            base64url_decode(wrapped_keys[0]),
+            base64url_decode(wrapped_keys[1]))
+        for recipient_token, recipient in zip(token['recipients'],
+                                              recipients):
+            self.assertEqual(recipient_token['header']['kid'],
+                             recipient['kid'])
+
+        # Decrypt the same token with each recipient's own key in a
+        # separate JWE instance and keep each recipient's result.
+        recipient_decryptions = {}
+        for recipient in recipients:
+            decrypted = jwe.JWE()
+            decrypted.deserialize(serialized)
+            decrypted.decrypt(recipient['key'])
+            recipient_decryptions[recipient['kid']] = decrypted
+            self.assertEqual(decrypted.payload, business_payload)
+            self.assertEqual(json_decode(decrypted.payload),
+                             json_decode(business_payload))
+
+        # Both recipients preserved the identical business payload and
+        # recovered the same shared CEK from their independent wrapped
+        # keys.
+        self.assertEqual(
+            set(recipient_decryptions),
+            {'temp-recipient-1', 'temp-recipient-2'})
+        self.assertEqual(
+            recipient_decryptions['temp-recipient-1'].payload,
+            recipient_decryptions['temp-recipient-2'].payload)
+        self.assertEqual(
+            recipient_decryptions['temp-recipient-1'].cek,
+            recipient_decryptions['temp-recipient-2'].cek)
+        self.assertEqual(
+            recipient_decryptions['temp-recipient-1'].cek,
+            token_obj.cek)
+
+        # The single shared tag authenticates the shared ciphertext for
+        # both recipients: flipping one tag byte rejects both decryptions.
+        alphabet = ('ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+                    'abcdefghijklmnopqrstuvwxyz0123456789-_')
+        tag = token['tag']
+        replacement = next(c for c in alphabet if c != tag[3])
+        tampered = dict(token)
+        tampered['tag'] = tag[:3] + replacement + tag[4:]
+        tampered_token = json_encode(tampered)
+        for recipient in recipients:
+            broken = jwe.JWE()
+            broken.deserialize(tampered_token)
+            with self.assertRaises(jwe.InvalidJWEData):
+                broken.decrypt(recipient['key'])
+
+    def test_json_jwe_multi_recipients_compact_rejected(self):
+        """Compact serialization cannot represent multiple recipients.
+
+        The compact JWE syntax (RFC 7516 section 7.2.1) has exactly one
+        encrypted key segment and therefore describes a single recipient;
+        serializing a multi-recipient object as compact must raise
+        InvalidJWEOperation('Invalid number of recipients').
+        """
+        recipients = [
+            jwk.JWK.generate(kty='oct', size=128, kid='compact-r1'),
+            jwk.JWK.generate(kty='oct', size=128, kid='compact-r2'),
+        ]
+        token_obj = jwe.JWE(
+            plaintext=b'compact-is-single-recipient-only',
+            protected={'alg': 'A128KW', 'enc': 'A128GCM'})
+        for index, key in enumerate(recipients, start=1):
+            token_obj.add_recipient(
+                key, header={'kid': f'compact-r{index}'})
+
+        serialized = token_obj.serialize()
+        self.assertEqual(
+            len(json_decode(serialized)['recipients']), 2)
+
+        # Explicit error when the multi-recipient token is forced into
+        # the single-recipient compact representation.
+        with self.assertRaisesRegex(jwe.InvalidJWEOperation,
+                                    'Invalid number of recipients'):
+            token_obj.serialize(compact=True)
+
+        # The rejected conversion does not corrupt the JSON token.
+        self.assertEqual(token_obj.serialize(), serialized)
+
+        # Control: one recipient with the same protected headers yields
+        # a valid five-segment compact token that decrypts correctly.
+        single = jwe.JWE(
+            plaintext=b'compact-is-single-recipient-only',
+            protected={'alg': 'A128KW', 'enc': 'A128GCM'})
+        single.add_recipient(recipients[0],
+                             header={'kid': 'compact-r1'})
+        compact = single.serialize(compact=True)
+        self.assertEqual(compact.count('.'), 4)
+        compacted = jwe.JWE()
+        compacted.deserialize(compact, recipients[0])
+        self.assertEqual(compacted.payload,
+                         b'compact-is-single-recipient-only')
+
     def test_jwe_zip_in_unprotected_header(self):
         payload = b'test-zip'
         key = jwk.JWK.generate(kty='oct', size=128)
