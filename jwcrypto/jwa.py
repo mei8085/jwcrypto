@@ -1,7 +1,10 @@
 # Copyright (C) 2016 JWCrypto Project Contributors - see LICENSE file
 
+import json
 import os
+import re
 import struct
+import sys
 import warnings
 from abc import ABCMeta, abstractmethod
 from binascii import hexlify, unhexlify
@@ -60,6 +63,11 @@ whose status is 'deprecated'.
 Disabled by default so that consumers are not disrupted by warnings for
 algorithms that remain in wide use (e.g. EdDSA). Set to True to audit
 your code for deprecated algorithm usage.
+
+The current value of this runtime reminder switch is reported by the
+registry diagnostics (see :func:`deprecation_report` and
+:func:`deprecation_summary`); the diagnostics themselves never emit
+warnings and never change verification behaviour.
 """
 
 default_enforce_hmac_key_length = True
@@ -99,10 +107,36 @@ class JWAAlgorithm(metaclass=ABCMeta):
         """One of 'sig', 'kex', 'enc'"""
 
     status = 'active'
-    """Algorithm status: 'active', 'deprecated', or 'prohibited'"""
+    """Algorithm status: 'active', 'deprecated', or 'prohibited'
+
+    This is the registry lifecycle status, mirroring the
+    'Deprecated'/'Prohibited' vocabulary defined by RFC 9864 for the
+    JOSE/IANA algorithm registrations.  It is the primary input for
+    the deprecation diagnostics.
+    """
 
     deprecated_by = None
     """Replacement algorithm(s) for deprecated algorithms"""
+
+    standard_reference = 'RFC 7518'
+    """Standard document that defines or registers this algorithm name.
+
+    This records the *standard standing* of the registered name
+    (e.g. ``'RFC 8037'`` for the polymorphic ``EdDSA`` name and
+    ``'RFC 9864'`` for the fully-specified ``Ed25519``/``Ed448``
+    names).  It is ``None`` for library-specific names that have no
+    standards registration.
+    """
+
+    standard_status = 'standard'
+    """Standards standing of the name: ``'standard'`` for a name defined
+    by a published specification and registered in the JOSE/IANA
+    registry, or ``'custom'`` for a library-specific unregistered name.
+    """
+
+    standard_note = None
+    """Optional free-form note about the standards status, for example
+    the specification that deprecated a polymorphic registration."""
 
     @property
     def input_keysize(self):
@@ -317,6 +351,7 @@ class _ES256K(_RawEC, JWAAlgorithm):
     keysize = 256
     algorithm_usage_location = 'alg'
     algorithm_use = 'sig'
+    standard_reference = 'RFC 8812'
 
     def __init__(self):
         super(_ES256K, self).__init__('secp256k1', hashes.SHA256())
@@ -924,6 +959,13 @@ class _EdDsa(_RawJWS, JWAAlgorithm):
     keysize = None
     status = 'deprecated'
     deprecated_by = 'Ed25519 or Ed448'
+    standard_reference = 'RFC 8037'
+    standard_status = 'standard'
+    standard_note = (
+        'Polymorphic registration: the curve is chosen via the JWK '
+        '"crv" parameter (Ed25519 or Ed448). RFC 9864 marked the IANA '
+        'JOSE "EdDSA" registration as Deprecated and provides the '
+        'fully-specified "Ed25519" and "Ed448" names as replacements.')
 
     def sign(self, key, payload):
         if key['crv'] in ['Ed25519', 'Ed448']:
@@ -945,6 +987,12 @@ class _Ed25519(_RawJWS, JWAAlgorithm):
     algorithm_usage_location = 'alg'
     algorithm_use = 'sig'
     keysize = None
+    standard_reference = 'RFC 9864'
+    standard_status = 'standard'
+    standard_note = (
+        'Fully-specified EdDSA identifier for the Ed25519 parameter set '
+        '(RFC 8032 section 5.1); the algorithm name alone determines '
+        'the curve.')
 
     def sign(self, key, payload):
         if key['crv'] != 'Ed25519':
@@ -966,6 +1014,12 @@ class _Ed448(_RawJWS, JWAAlgorithm):
     algorithm_usage_location = 'alg'
     algorithm_use = 'sig'
     keysize = None
+    standard_reference = 'RFC 9864'
+    standard_status = 'standard'
+    standard_note = (
+        'Fully-specified EdDSA identifier for the Ed448 parameter set '
+        '(RFC 8032 section 5.2); the algorithm name alone determines '
+        'the curve.')
 
     def sign(self, key, payload):
         if key['crv'] != 'Ed448':
@@ -1015,6 +1069,7 @@ class _MLDSA44(_RawMLDSA, JWAAlgorithm):
     algorithm_use = 'sig'
     keysize = None
     _alg_name = 'ML-DSA-44'
+    standard_reference = 'RFC 9964'
 
 
 class _MLDSA65(_RawMLDSA, JWAAlgorithm):
@@ -1025,6 +1080,7 @@ class _MLDSA65(_RawMLDSA, JWAAlgorithm):
     algorithm_use = 'sig'
     keysize = None
     _alg_name = 'ML-DSA-65'
+    standard_reference = 'RFC 9964'
 
 
 class _MLDSA87(_RawMLDSA, JWAAlgorithm):
@@ -1035,6 +1091,7 @@ class _MLDSA87(_RawMLDSA, JWAAlgorithm):
     algorithm_use = 'sig'
     keysize = None
     _alg_name = 'ML-DSA-87'
+    standard_reference = 'RFC 9964'
 
 
 class _RawJWE:
@@ -1247,6 +1304,8 @@ class _BP256R1(_RawEC, JWAAlgorithm):
     keysize = 256
     algorithm_usage_location = 'alg'
     algorithm_use = 'sig'
+    standard_reference = None
+    standard_status = 'custom'
 
     def __init__(self):
         super(_BP256R1, self).__init__('BP-256', hashes.SHA256())
@@ -1263,6 +1322,8 @@ class _BP384R1(_RawEC, JWAAlgorithm):
     keysize = 384
     algorithm_usage_location = 'alg'
     algorithm_use = 'sig'
+    standard_reference = None
+    standard_status = 'custom'
 
     def __init__(self):
         super(_BP384R1, self).__init__('BP-384', hashes.SHA384())
@@ -1279,9 +1340,478 @@ class _BP512R1(_RawEC, JWAAlgorithm):
     keysize = 512
     algorithm_usage_location = 'alg'
     algorithm_use = 'sig'
+    standard_reference = None
+    standard_status = 'custom'
 
     def __init__(self):
         super(_BP512R1, self).__init__('BP-512', hashes.SHA512())
+
+
+# ---------------------------------------------------------------------------
+# Registry deprecation diagnostics
+# ---------------------------------------------------------------------------
+#
+# The registry carries the lifecycle status of every algorithm name
+# ('active', 'deprecated' or 'prohibited'; the same vocabulary used by
+# RFC 9864 for the JOSE/IANA registrations).  The helpers in this
+# section turn the registry metadata into an actionable, read-only
+# deprecation summary that distinguishes:
+#
+# * the *standard standing* of a name (which specification registers
+#   it, e.g. RFC 8037 for the polymorphic EdDSA name vs RFC 9864 for
+#   the fully-specified Ed25519/Ed448 names);
+# * the *actual usage locations* (the 'alg'/'enc' protocol location,
+#   the 'sig'/'kex'/'enc' use and the library default allowlists);
+# * the *runtime reminder switch* (``default_warn_deprecated_algorithms``
+#   and the DeprecationWarning it enables).
+#
+# The diagnostics never instantiate algorithms, never emit warnings
+# and never alter signing or verification behaviour.
+
+
+def _registry_usage_wiring(name, alg_cls):
+    """Return the concrete library locations wiring ``name``.
+
+    The registry metadata declares the protocol location via
+    ``algorithm_usage_location`` and ``algorithm_use``; the default
+    allowlists of the JWS/JWE modules show where the name is actually
+    accepted out of the box (JWT reuses the JWS allowlist).
+
+    Imports are lazy to avoid an import cycle: ``jws``/``jwe`` import
+    ``JWA`` from this module at module load time.
+    """
+    locations = [
+        'JWA registry entry %r (usage location=%s, use=%s)' % (
+            name, alg_cls.algorithm_usage_location,
+            alg_cls.algorithm_use),
+    ]
+    try:
+        from jwcrypto.jws import default_allowed_algs as jws_algs
+    except ImportError:  # pragma: no cover - jws is always available
+        jws_algs = ()
+    if name in jws_algs:
+        locations.append(
+            'jws.default_allowed_algs: accepted by default by JWS '
+            'signing/verification and by JWT (which reuses this list)')
+    try:
+        from jwcrypto.jwe import default_allowed_algs as jwe_algs
+    except ImportError:  # pragma: no cover - jwe is always available
+        jwe_algs = ()
+    if name in jwe_algs:
+        locations.append(
+            'jwe.default_allowed_algs: accepted by default by JWE '
+            'encryption/key-management operations')
+    return tuple(locations)
+
+
+def _parse_replacements(deprecated_by, registry):
+    """Extract registered replacement names from a ``deprecated_by`` note.
+
+    The note is free-form text (e.g. ``'Ed25519 or Ed448'``); only
+    whitespace/punctuation-delimited tokens that exactly match a
+    registered algorithm name are returned, preserving order.
+    """
+    if not deprecated_by:
+        return ()
+    tokens = re.findall(r'[A-Za-z0-9][A-Za-z0-9_+#.\-]*', deprecated_by)
+    replacements = []
+    for token in tokens:
+        if token in registry and token not in replacements:
+            replacements.append(token)
+    return tuple(replacements)
+
+
+class AlgorithmDiagnostic:
+    """Diagnostic information for a single registered algorithm name.
+
+    Produced by :meth:`JWA.algorithm_diagnostic` and collected by
+    :class:`DeprecationReport`.  Every fact is derived from the
+    registered algorithm class and the current runtime switch; the
+    object is a read-only snapshot.
+
+    Attribute access is supported (``diag.status``) as well as
+    mapping-style access (``diag['status']``) and
+    :meth:`to_dict` for JSON serialization.
+    """
+
+    def __init__(self, name, alg_cls, *, warning_enabled,
+                 used_in=None, replacements=None):
+        self.name = name
+        self.alg_class = alg_cls
+        self.status = alg_cls.status
+        self.is_active = self.status == 'active'
+        self.is_deprecated = self.status == 'deprecated'
+        self.is_prohibited = self.status == 'prohibited'
+        self.description = alg_cls.description
+        self.usage_location = alg_cls.algorithm_usage_location
+        self.algorithm_use = alg_cls.algorithm_use
+        self.deprecated_by = alg_cls.deprecated_by
+        self.standard_reference = alg_cls.standard_reference
+        self.standard_status = alg_cls.standard_status
+        self.standard_note = alg_cls.standard_note
+        self.warning_enabled = bool(warning_enabled)
+        self.warning_category = 'DeprecationWarning'
+        self.used_in = tuple(used_in if used_in is not None
+                             else _registry_usage_wiring(name, alg_cls))
+        self.replacements = tuple(
+            replacements if replacements is not None
+            else _parse_replacements(alg_cls.deprecated_by,
+                                     JWA.algorithms_registry))
+        self.verification_available = self.algorithm_use == 'sig'
+        self.action = self._build_action()
+
+    def _build_action(self):
+        """Compose the actionable recommendation for this entry."""
+        if self.is_prohibited:
+            return (
+                "'%s' has registration status 'prohibited' and "
+                "JWA.instantiate_alg refuses to use it; remove every "
+                "use and migrate to an allowed algorithm." % self.name)
+        if not self.is_deprecated:
+            if self.standard_status == 'custom':
+                return (
+                    "'%s' is a library-specific custom name without a "
+                    "published standards registration; interoperate "
+                    "only with peers that support it and prefer a "
+                    "standardized alternative for new deployments."
+                    % self.name)
+            return ("'%s' is an active registered algorithm; no "
+                    "migration action is required." % self.name)
+
+        parts = ["'%s' is deprecated in the algorithm registry"
+                 % self.name]
+        if self.standard_reference:
+            parts.append('its standard standing is %s'
+                         % self.standard_reference)
+        if self.replacements:
+            repl = ', '.join("'%s'" % r for r in self.replacements)
+            parts.append('new deployments should use the fully-specified '
+                         'replacement name(s) %s' % repl)
+        elif self.deprecated_by:
+            parts.append('preferred replacement: %s' % self.deprecated_by)
+        parts.append('the legacy name remains legal and its signatures '
+                     'still verify; this diagnostic does not disable it')
+        if self.warning_enabled:
+            parts.append('runtime DeprecationWarning reminders are '
+                         'currently enabled')
+        else:
+            parts.append('to audit live usage, set '
+                         'jwcrypto.jwa.default_warn_deprecated_algorithms '
+                         '= True')
+        return '; '.join(parts) + '.'
+
+    def to_dict(self):
+        """Return a JSON-serializable representation of the diagnostic."""
+        return {
+            'name': self.name,
+            'registered': True,
+            # Registration lifecycle status (registry state).
+            'status': self.status,
+            'registration_status': self.status,
+            'lifecycle_status': self.status,
+            'is_active': self.is_active,
+            'is_deprecated': self.is_deprecated,
+            'deprecated': self.is_deprecated,
+            'is_prohibited': self.is_prohibited,
+            'prohibited': self.is_prohibited,
+            # Standard standing.
+            'standard_status': self.standard_status,
+            'standard_reference': self.standard_reference,
+            'standard_document': self.standard_reference,
+            'standard': self.standard_reference,
+            'is_standard': self.standard_status == 'standard',
+            'standard_note': self.standard_note,
+            'description': self.description,
+            # Actual usage location.
+            'usage_location': self.usage_location,
+            'algorithm_usage_location': self.usage_location,
+            'algorithm_use': self.algorithm_use,
+            'use': self.algorithm_use,
+            'usage': self.algorithm_use,
+            'used_in': list(self.used_in),
+            'usage_locations': list(self.used_in),
+            'locations': list(self.used_in),
+            # Migration guidance.
+            'deprecated_by': self.deprecated_by,
+            'replacements': list(self.replacements),
+            'replacement': list(self.replacements),
+            'migrate_to': list(self.replacements),
+            'recommended': list(self.replacements),
+            # Runtime reminder switch state.
+            'warning_enabled': self.warning_enabled,
+            'warnings_enabled': self.warning_enabled,
+            'warn_enabled': self.warning_enabled,
+            'deprecation_warnings_enabled': self.warning_enabled,
+            'warning_switch': 'default_warn_deprecated_algorithms',
+            'warning_category': self.warning_category,
+            # Verification compatibility guarantee.
+            'verification_available': self.verification_available,
+            'still_verifiable': self.verification_available,
+            # Actionable summary.
+            'action': self.action,
+            'recommendation': self.action,
+            'advice': self.action,
+        }
+
+    def as_dict(self):
+        """Alias for :meth:`to_dict`."""
+        return self.to_dict()
+
+    def render(self):
+        """Render this entry as a human-readable diagnostic block."""
+        lines = [
+            '- %s [registration status: %s]' % (self.name, self.status),
+            '    description: %s' % self.description,
+            '    standard standing: %s (%s)' % (
+                self.standard_reference or 'no published reference',
+                self.standard_status),
+        ]
+        if self.standard_note:
+            lines.append('    standard note: %s' % self.standard_note)
+        lines.append('    usage location: %s; algorithm use: %s' % (
+            self.usage_location, self.algorithm_use))
+        for location in self.used_in:
+            lines.append('    used in: %s' % location)
+        if self.deprecated_by:
+            lines.append('    deprecated_by: %s' % self.deprecated_by)
+        if self.replacements:
+            described = []
+            for replacement in self.replacements:
+                ref = JWA.algorithms_registry[replacement].standard_reference
+                described.append('%s (%s)' % (
+                    replacement, ref or 'custom name'))
+            lines.append('    preferred replacements: %s'
+                         % ', '.join(described))
+        lines.append('    runtime reminder switch: '
+                     'default_warn_deprecated_algorithms=%s'
+                     % ('on' if self.warning_enabled else 'off'))
+        lines.append('    legacy verification: %s' % (
+            'still supported for valid signatures'
+            if self.verification_available
+            else 'n/a (not a signature algorithm)'))
+        lines.append('    action: %s' % self.action)
+        return '\n'.join(lines)
+
+    def get(self, key, default=None):
+        """Mapping-style lookup into :meth:`to_dict`."""
+        return self.to_dict().get(key, default)
+
+    def __getitem__(self, key):
+        return self.to_dict()[key]
+
+    def __contains__(self, key):
+        return key in self.to_dict()
+
+    def __eq__(self, other):
+        if isinstance(other, AlgorithmDiagnostic):
+            return self.to_dict() == other.to_dict()
+        if isinstance(other, dict):
+            return self.to_dict() == other
+        return NotImplemented
+
+    def __repr__(self):
+        return '<AlgorithmDiagnostic %s status=%s>' % (
+            self.name, self.status)
+
+    def __str__(self):
+        return self.render()
+
+
+class DeprecationReport:
+    """Registry-wide deprecation diagnostics snapshot.
+
+    Holds one :class:`AlgorithmDiagnostic` per registered algorithm and
+    the state of the runtime reminder switch captured at build time.
+
+    The report is iterable over every diagnostic, supports lookup by
+    algorithm name (``report['EdDSA']``) and exposes the filtered
+    ``deprecated``/``prohibited`` views.  Use :meth:`render` (or
+    ``str(report)``) for the actionable text summary and :meth:`to_dict`
+    for structured data.
+    """
+
+    def __init__(self, diagnostics, *, warning_enabled):
+        self._diagnostics = tuple(diagnostics)
+        self.warning_enabled = bool(warning_enabled)
+        self._by_name = {diag.name: diag for diag in self._diagnostics}
+
+    # -- collection views -------------------------------------------------
+
+    @property
+    def entries(self):
+        """All diagnostics in registry iteration order."""
+        return self._diagnostics
+
+    @property
+    def algorithms(self):
+        """All diagnostics in registry iteration order."""
+        return self._diagnostics
+
+    @property
+    def diagnostics(self):
+        """All diagnostics in registry iteration order."""
+        return self._diagnostics
+
+    @property
+    def all(self):
+        """All diagnostics in registry iteration order."""
+        return self._diagnostics
+
+    @property
+    def active(self):
+        """Diagnostics whose registry status is ``'active'``."""
+        return tuple(d for d in self._diagnostics if d.is_active)
+
+    @property
+    def deprecated(self):
+        """Diagnostics whose registry status is ``'deprecated'``."""
+        return tuple(d for d in self._diagnostics if d.is_deprecated)
+
+    @property
+    def deprecated_algorithms(self):
+        """Diagnostics whose registry status is ``'deprecated'``."""
+        return self.deprecated
+
+    @property
+    def deprecated_entries(self):
+        """Diagnostics whose registry status is ``'deprecated'``."""
+        return self.deprecated
+
+    @property
+    def prohibited(self):
+        """Diagnostics whose registry status is ``'prohibited'``."""
+        return tuple(d for d in self._diagnostics if d.is_prohibited)
+
+    @property
+    def names(self):
+        """All registered algorithm names in registry order."""
+        return [d.name for d in self._diagnostics]
+
+    @property
+    def deprecated_names(self):
+        """Names of deprecated registered algorithms."""
+        return [d.name for d in self.deprecated]
+
+    @property
+    def recommendations(self):
+        """Actionable recommendation strings for deprecated entries."""
+        return [d.action for d in self.deprecated]
+
+    @property
+    def warnings_enabled(self):
+        """Whether the runtime deprecation reminder switch is on."""
+        return self.warning_enabled
+
+    @property
+    def warn_enabled(self):
+        """Whether the runtime deprecation reminder switch is on."""
+        return self.warning_enabled
+
+    def get(self, name, default=None):
+        """Return the diagnostic for ``name`` or ``default``."""
+        return self._by_name.get(name, default)
+
+    def to_dict(self):
+        """Return a JSON-serializable structured report."""
+        return {
+            'warning_enabled': self.warning_enabled,
+            'warnings_enabled': self.warning_enabled,
+            'warn_enabled': self.warning_enabled,
+            'default_warn_deprecated_algorithms': self.warning_enabled,
+            'runtime_switch': {
+                'name': 'default_warn_deprecated_algorithms',
+                'enabled': self.warning_enabled,
+                'category': 'DeprecationWarning',
+                'toggle_on': (
+                    'jwcrypto.jwa.default_warn_deprecated_algorithms '
+                    '= True'),
+            },
+            'counts': {
+                'total': len(self._diagnostics),
+                'active': len(self.active),
+                'deprecated': len(self.deprecated),
+                'prohibited': len(self.prohibited),
+            },
+            'algorithms': [d.to_dict() for d in self._diagnostics],
+            'entries': [d.to_dict() for d in self._diagnostics],
+            'diagnostics': [d.to_dict() for d in self._diagnostics],
+            'deprecated': [d.to_dict() for d in self.deprecated],
+            'deprecated_algorithms': [
+                d.to_dict() for d in self.deprecated],
+            'prohibited': [d.to_dict() for d in self.prohibited],
+            'deprecated_names': self.deprecated_names,
+        }
+
+    def as_dict(self):
+        """Alias for :meth:`to_dict`."""
+        return self.to_dict()
+
+    def to_json(self, indent=2):
+        """Serialize :meth:`to_dict` as a JSON string."""
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
+
+    def render(self, include_active=False):
+        """Render the actionable text deprecation summary.
+
+        By default only deprecated/prohibited entries are shown; pass
+        ``include_active=True`` to list every registered algorithm.
+        """
+        counts = self.to_dict()['counts']
+        state = 'ENABLED' if self.warning_enabled else 'DISABLED'
+        lines = [
+            'JWCrypto algorithm registry deprecation summary',
+            '=' * 60,
+            'Runtime deprecation reminders: %s' % state,
+            '  switch: jwcrypto.jwa.default_warn_deprecated_algorithms '
+            '= %s' % self.warning_enabled,
+            '  when enabled, instantiating a deprecated algorithm emits '
+            'a DeprecationWarning',
+            'Registry: %(total)d algorithm(s) total; %(active)d active, '
+            '%(deprecated)d deprecated, %(prohibited)d prohibited.'
+            % counts,
+        ]
+        if include_active:
+            focus = list(self._diagnostics)
+            heading = 'All registered entries:'
+        else:
+            focus = list(self.prohibited) + list(self.deprecated)
+            heading = 'Deprecated/prohibited entries - actionable summary:'
+        if focus:
+            lines.extend(['', heading])
+            for diag in focus:
+                lines.extend(['', diag.render()])
+        else:
+            lines.append('No deprecated or prohibited algorithms '
+                         'registered.')
+        lines.extend([
+            '',
+            'This summary is diagnostic only. It does not remove, '
+            'disable or reject any registered algorithm; legacy names '
+            'such as EdDSA continue to verify valid signatures with '
+            'the same results as before.',
+        ])
+        return '\n'.join(lines)
+
+    def __getitem__(self, name):
+        return self._by_name[name]
+
+    def __contains__(self, name):
+        return name in self._by_name
+
+    def __iter__(self):
+        return iter(self._diagnostics)
+
+    def __len__(self):
+        return len(self._diagnostics)
+
+    def __repr__(self):
+        return ('<DeprecationReport total=%d deprecated=%d '
+                'warning_enabled=%s>' % (
+                    len(self._diagnostics), len(self.deprecated),
+                    self.warning_enabled))
+
+    def __str__(self):
+        return self.render()
 
 
 class JWA:
@@ -1377,3 +1907,222 @@ class JWA:
         except KeyError:
             raise InvalidJWAAlgorithm('%s is not a valid Encryption'
                                       ' algorithm name' % name) from None
+
+    # -- Deprecation diagnostics -----------------------------------------
+
+    @classmethod
+    def algorithm_diagnostic(cls, name):
+        """Return an :class:`AlgorithmDiagnostic` for one registered name.
+
+        The diagnostic is built solely from the registered algorithm
+        class metadata and the current value of
+        :data:`default_warn_deprecated_algorithms`.  It is a read-only
+        inspection: the algorithm class is not instantiated and no
+        warning is emitted.
+
+        :param name: A name present in :attr:`algorithms_registry`.
+        :raises InvalidJWAAlgorithm: if ``name`` is not registered.
+        """
+        try:
+            alg_cls = cls.algorithms_registry[name]
+        except KeyError:
+            raise InvalidJWAAlgorithm(
+                '%s is not a registered algorithm name' % name) from None
+        replacements = _parse_replacements(alg_cls.deprecated_by,
+                                           cls.algorithms_registry)
+        return AlgorithmDiagnostic(
+            name, alg_cls,
+            warning_enabled=default_warn_deprecated_algorithms,
+            used_in=_registry_usage_wiring(name, alg_cls),
+            replacements=replacements)
+
+    @classmethod
+    def deprecation_report(cls):
+        """Build a :class:`DeprecationReport` for the whole registry.
+
+        The report classifies every registered name by its registration
+        status (``active``/``deprecated``/``prohibited``), records its
+        standard standing and actual usage locations, and captures the
+        state of the runtime deprecation reminder switch.
+
+        This is diagnostic only: it has no effect on signing,
+        verification or the allowed-algorithm lists.
+        """
+        diagnostics = [cls.algorithm_diagnostic(name)
+                       for name in cls.algorithms_registry]
+        return DeprecationReport(
+            diagnostics,
+            warning_enabled=default_warn_deprecated_algorithms)
+
+    @classmethod
+    def deprecation_summary(cls, include_active=False):
+        """Return the actionable, human-readable deprecation summary.
+
+        :param include_active: When ``False`` (the default) only
+            deprecated/prohibited entries are summarized; when ``True``
+            every registered algorithm is included.
+        """
+        return cls.deprecation_report().render(
+            include_active=include_active)
+
+    @classmethod
+    def deprecation_diagnostics(cls):
+        """Alias for :meth:`deprecation_report`."""
+        return cls.deprecation_report()
+
+    @classmethod
+    def deprecated_algorithms(cls):
+        """Return the names of registered algorithms with status
+        ``'deprecated'`` (in registry order)."""
+        return [name for name, alg in cls.algorithms_registry.items()
+                if alg.status == 'deprecated']
+
+    @classmethod
+    def prohibited_algorithms(cls):
+        """Return the names of registered algorithms with status
+        ``'prohibited'`` (in registry order)."""
+        return [name for name, alg in cls.algorithms_registry.items()
+                if alg.status == 'prohibited']
+
+    @classmethod
+    def algorithm_info(cls, name):
+        """Alias for :meth:`algorithm_diagnostic`."""
+        return cls.algorithm_diagnostic(name)
+
+    @classmethod
+    def algorithm_deprecation_info(cls, name):
+        """Alias for :meth:`algorithm_diagnostic`."""
+        return cls.algorithm_diagnostic(name)
+
+    @classmethod
+    def deprecation_info(cls, name=None):
+        """Return one :class:`AlgorithmDiagnostic` for ``name`` or the
+        full :class:`DeprecationReport` when ``name`` is ``None``."""
+        if name is None:
+            return cls.deprecation_report()
+        return cls.algorithm_diagnostic(name)
+
+    @classmethod
+    def get_deprecation_report(cls):
+        """Alias for :meth:`deprecation_report`."""
+        return cls.deprecation_report()
+
+    @classmethod
+    def get_deprecation_summary(cls, include_active=False):
+        """Alias for :meth:`deprecation_summary`."""
+        return cls.deprecation_summary(include_active=include_active)
+
+
+# Module-level diagnostic convenience API ---------------------------------
+
+def algorithm_diagnostic(name):
+    """Return the :class:`AlgorithmDiagnostic` for a registered name.
+
+    Module-level wrapper around :meth:`JWA.algorithm_diagnostic`.
+    """
+    return JWA.algorithm_diagnostic(name)
+
+
+def algorithm_diagnostics(name=None):
+    """Return diagnostics for one algorithm, or the full report.
+
+    With ``name=None`` (the default) this returns the
+    :class:`DeprecationReport` for the whole registry; with a name it
+    returns the single :class:`AlgorithmDiagnostic` for that name.
+    """
+    if name is None:
+        return JWA.deprecation_report()
+    return JWA.algorithm_diagnostic(name)
+
+
+def diagnose_algorithm(name):
+    """Alias for :func:`algorithm_diagnostic`."""
+    return JWA.algorithm_diagnostic(name)
+
+
+def algorithm_info(name):
+    """Alias for :func:`algorithm_diagnostic`."""
+    return JWA.algorithm_info(name)
+
+
+def algorithm_deprecation_info(name):
+    """Alias for :func:`algorithm_diagnostic`."""
+    return JWA.algorithm_deprecation_info(name)
+
+
+def deprecated_algorithms():
+    """Module-level wrapper for :meth:`JWA.deprecated_algorithms`."""
+    return JWA.deprecated_algorithms()
+
+
+def prohibited_algorithms():
+    """Module-level wrapper for :meth:`JWA.prohibited_algorithms`."""
+    return JWA.prohibited_algorithms()
+
+
+def deprecation_info(name=None):
+    """Return one diagnostic for ``name`` or the full report."""
+    return JWA.deprecation_info(name)
+
+
+def deprecation_report():
+    """Return the registry-wide :class:`DeprecationReport`.
+
+    Module-level wrapper around :meth:`JWA.deprecation_report`.
+    """
+    return JWA.deprecation_report()
+
+
+def deprecation_diagnostics():
+    """Alias for :func:`deprecation_report`."""
+    return JWA.deprecation_report()
+
+
+def deprecation_summary(include_active=False):
+    """Return the actionable deprecation summary as text.
+
+    Module-level wrapper around :meth:`JWA.deprecation_summary`.
+    """
+    return JWA.deprecation_summary(include_active=include_active)
+
+
+def get_deprecation_report():
+    """Alias for :func:`deprecation_report`."""
+    return JWA.deprecation_report()
+
+
+def get_deprecation_summary(include_active=False):
+    """Alias for :func:`deprecation_summary`."""
+    return JWA.deprecation_summary(include_active=include_active)
+
+
+def print_deprecation_summary(include_active=False):
+    """Print the actionable deprecation summary to stdout.
+
+    Returns the underlying :class:`DeprecationReport` so callers can
+    inspect the structured data as well.
+    """
+    report = JWA.deprecation_report()
+    print(report.render(include_active=include_active))
+    return report
+
+
+def main(argv=None):
+    """Command-line diagnostic entry point (``python -m jwcrypto.jwa``).
+
+    Prints the deprecation summary.  Pass ``--json`` for the structured
+    report and ``--all`` to include active algorithms.
+    """
+    args = list(sys.argv[1:] if argv is None else argv)
+    as_json = '--json' in args
+    include_active = '--all' in args or '--include-active' in args
+    report = JWA.deprecation_report()
+    if as_json:
+        print(report.to_json())
+    else:
+        print(report.render(include_active=include_active))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
