@@ -2042,6 +2042,287 @@ class TestJWE(unittest.TestCase):
                     recipient=key)
 
 
+class TestJWEAAD(unittest.TestCase):
+    """Binding of the JSON JWE ``aad`` member to the authentication tag.
+
+    The JSON serialization carries an optional ``aad`` member (the
+    RFC 7520 Section 5.10 convention).  The AAD actually authenticated
+    by the content encryption algorithm is
+    ``BASE64URL(protected) + '.' + BASE64URL(aad)``, so tampering with
+    the member must make decryption fail.  The tests below cover null
+    and default values, flattened and general JSON serializations,
+    AAD tampering/removal and the cases that cannot be converted
+    losslessly to compact serialization.
+    """
+
+    payload = b'aad-is-bound-to-the-authentication-result'
+
+    def setUp(self):
+        self.key = jwk.JWK.generate(kty='oct', size=256)
+        self.protected = json_encode(
+            {'alg': 'A256KW', 'enc': 'A256GCM'})
+
+    def _flat_token(self, aad=None, key=None, protected=None):
+        """Create a flattened (single-recipient) JSON JWE with AAD."""
+        e = jwe.JWE(plaintext=self.payload,
+                    protected=protected or self.protected,
+                    aad=aad, recipient=key or self.key)
+        token = e.serialize()
+        return e, token, json_decode(token)
+
+    def _general_token(self, aad=b'shared-aad', recipients=2,
+                       protected=None):
+        """Create a general JSON JWE with several recipients and AAD."""
+        keys = [jwk.JWK.generate(kty='oct', size=256,
+                                 kid='recipient-%d' % i)
+                for i in range(recipients)]
+        if protected is None:
+            protected = {'enc': 'A256GCM'}
+        e = jwe.JWE(plaintext=self.payload, protected=protected,
+                    aad=aad, flattened=False)
+        for i, k in enumerate(keys):
+            e.add_recipient(k, header={'alg': 'A256KW',
+                                       'kid': 'recipient-%d' % i})
+        token = e.serialize()
+        return e, token, json_decode(token), keys
+
+    @staticmethod
+    def _with_aad(obj, aad_bytes):
+        bad = dict(obj)
+        bad['aad'] = base64url_encode(aad_bytes)
+        return json_encode(bad)
+
+    def test_aad_absent_by_default(self):
+        e, token, obj = self._flat_token(aad=None)
+        self.assertNotIn('aad', obj)
+        self.assertNotIn('aad', e.objects)
+        d = jwe.JWE()
+        d.deserialize(token, self.key)
+        self.assertEqual(d.payload, self.payload)
+        # A plain single-recipient token stays compact-convertible.
+        compact = e.serialize(compact=True)
+        self.assertEqual(compact.count('.'), 4)
+
+    def test_aad_empty_values_are_default(self):
+        for aad in (None, b'', ''):
+            with self.subTest(aad=aad):
+                e, token, obj = self._flat_token(aad=aad)
+                self.assertNotIn('aad', obj)
+                d = jwe.JWE()
+                d.deserialize(token, self.key)
+                self.assertEqual(d.payload, self.payload)
+                self.assertEqual(e.serialize(compact=True).count('.'), 4)
+
+    def test_aad_json_null_and_empty_member_are_absent(self):
+        # Start from a token encrypted without any extra AAD and inject
+        # a null / empty-string "aad" member as a lenient producer might.
+        _, _, base_obj = self._flat_token(aad=None)
+        for member in (None, ''):
+            with self.subTest(member=member):
+                token = json_encode(dict(base_obj, aad=member))
+                d = jwe.JWE()
+                d.deserialize(token, self.key)
+                self.assertEqual(d.payload, self.payload)
+                # Normalized away when re-serialized to JSON.
+                self.assertNotIn('aad', json_decode(d.serialize()))
+                # No external AAD data is lost: compact conversion works.
+                self.assertEqual(d.serialize(compact=True).count('.'), 4)
+                # The class-level entry point behaves identically.
+                d2 = jwe.JWE.from_jose_token(token)
+                d2.decrypt(self.key)
+                self.assertEqual(d2.payload, self.payload)
+
+    def test_aad_accepts_bytes_like_values(self):
+        for aad in (bytearray(b'bytearray-aad'),
+                    memoryview(b'memoryview-aad')):
+            with self.subTest(aad=type(aad).__name__):
+                e = jwe.JWE(plaintext=self.payload,
+                            protected=self.protected, aad=aad,
+                            recipient=self.key)
+                d = jwe.JWE()
+                d.deserialize(e.serialize(), self.key)
+                self.assertEqual(d.payload, self.payload)
+
+        with self.assertRaises(TypeError):
+            jwe.JWE(plaintext=self.payload, protected=self.protected,
+                    aad=12345, recipient=self.key)
+
+    def test_flat_json_aad_roundtrip_and_shape(self):
+        aad = b'flat-external-aad'
+        e, token, obj = self._flat_token(aad=aad)
+        # Flattened serialization keeps the recipient fields at top level
+        # and carries the AAD as unpadded base64url.
+        self.assertEqual(obj['aad'], base64url_encode(aad))
+        self.assertIn('encrypted_key', obj)
+        self.assertNotIn('recipients', obj)
+        self.assertEqual(
+            set(obj),
+            {'protected', 'encrypted_key', 'iv', 'ciphertext', 'tag',
+             'aad'})
+        # The object model retains the raw AAD bytes and JSON round-trip
+        # preserves them losslessly.
+        self.assertEqual(e.objects['aad'], aad)
+        d = jwe.JWE.from_jose_token(token)
+        self.assertEqual(d.objects['aad'], aad)
+        self.assertEqual(json_decode(d.serialize())['aad'], obj['aad'])
+        d.decrypt(self.key)
+        self.assertEqual(d.payload, self.payload)
+
+    def test_general_json_aad_roundtrip_multiple_recipients(self):
+        aad = b'general-shared-aad'
+        _, token, obj, keys = self._general_token(aad=aad, recipients=2)
+        # General serialization uses a recipients array while the shared
+        # AAD stays a single top-level member.
+        self.assertIn('recipients', obj)
+        self.assertEqual(len(obj['recipients']), 2)
+        self.assertEqual(obj['aad'], base64url_encode(aad))
+        self.assertNotIn('encrypted_key', obj)
+
+        keyset = jwk.JWKSet()
+        for k in keys:
+            keyset.add(k)
+
+        # A JWKSet indexed by recipient kid decrypts the shared payload.
+        d = jwe.JWE()
+        d.deserialize(token, keyset)
+        self.assertEqual(d.payload, self.payload)
+        self.assertEqual(
+            [h['kid'] for h in d.jose_header],
+            ['recipient-0', 'recipient-1'])
+
+        # Every recipient key independently recovers the same plaintext,
+        # proving the shared AAD is authenticated for all recipients.
+        for k in keys:
+            rd = jwe.JWE()
+            rd.deserialize(token, k)
+            self.assertEqual(rd.payload, self.payload)
+
+    def test_general_json_single_recipient_with_aad(self):
+        e = jwe.JWE(plaintext=self.payload,
+                    protected={'alg': 'A256KW', 'enc': 'A256GCM'},
+                    aad=b'one-recipient-aad', flattened=False,
+                    recipient=self.key)
+        token = e.serialize()
+        obj = json_decode(token)
+        self.assertIn('recipients', obj)
+        self.assertEqual(len(obj['recipients']), 1)
+        self.assertEqual(obj['aad'],
+                         base64url_encode(b'one-recipient-aad'))
+        d = jwe.JWE()
+        d.deserialize(token, self.key)
+        self.assertEqual(d.payload, self.payload)
+
+    def test_aad_tampering_flat_is_rejected(self):
+        _, _, obj = self._flat_token(aad=b'original-aad')
+
+        # Replace the AAD with a different, canonically encoded value.
+        bad = self._with_aad(obj, b'tampered-aad')
+        with self.assertRaises(jwe.InvalidJWEData):
+            jwe.JWE().deserialize(bad, self.key)
+
+        # Flip a single bit of the decoded AAD and re-encode canonically.
+        raw = bytearray(base64url_decode(obj['aad']))
+        raw[0] ^= 0x01
+        flipped = dict(obj)
+        flipped['aad'] = base64url_encode(bytes(raw))
+        with self.assertRaises(jwe.InvalidJWEData):
+            jwe.JWE().deserialize(json_encode(flipped), self.key)
+
+    def test_aad_removal_from_flat_token_is_rejected(self):
+        _, _, obj = self._flat_token(aad=b'original-aad')
+        stripped = {k: v for k, v in obj.items() if k != 'aad'}
+        with self.assertRaises(jwe.InvalidJWEData):
+            jwe.JWE().deserialize(json_encode(stripped), self.key)
+
+    def test_aad_tampering_general_json_is_rejected(self):
+        _, _, obj, keys = self._general_token(aad=b'general-aad',
+                                              recipients=2)
+        bad = self._with_aad(obj, b'general-tampered')
+
+        # A direct recipient key yields a deterministic authentication
+        # failure through the AEAD tag verification.
+        with self.assertRaises(jwe.InvalidJWEData):
+            jwe.JWE().deserialize(bad, keys[0])
+
+        # The JWKSet key-selection path must also reject the tampered
+        # token (it may surface as JWKeyNotFound while aggregating the
+        # per-key authentication failures).
+        keyset = jwk.JWKSet()
+        for k in keys:
+            keyset.add(k)
+        with self.assertRaises((jwe.InvalidJWEData, JWKeyNotFound)):
+            jwe.JWE().deserialize(bad, keyset)
+
+        # Removing the shared AAD from a token that was encrypted with
+        # it changes the authenticated data and must fail as well.
+        stripped = {k: v for k, v in obj.items() if k != 'aad'}
+        with self.assertRaises(jwe.InvalidJWEData):
+            jwe.JWE().deserialize(json_encode(stripped), keys[1])
+
+    def test_aad_binding_covers_cbc_hmac_encryption(self):
+        # The AES-CBC-HMAC content algorithms authenticate the AAD via
+        # the MAC over (AAD, IV, ciphertext, length); exercise that path
+        # as well as the GCM path used by the other tests.
+        key = jwk.JWK.generate(kty='oct', size=256)
+        protected = json_encode(
+            {'alg': 'A256KW', 'enc': 'A256CBC-HS512'})
+        e = jwe.JWE(plaintext=self.payload, protected=protected,
+                    aad=b'cbc-hmac-aad', recipient=key)
+        token = e.serialize()
+        jwe.JWE().deserialize(token, key)
+
+        obj = json_decode(token)
+        obj['aad'] = base64url_encode(b'cbc-hmac-tampered')
+        with self.assertRaises(jwe.InvalidJWEData):
+            jwe.JWE().deserialize(json_encode(obj), key)
+
+    def test_compact_rejected_when_aad_present(self):
+        e, token, _ = self._flat_token(aad=b'cannot-fit-in-compact')
+        with self.assertRaises(jwe.InvalidJWEOperation) as cm:
+            e.serialize(compact=True)
+        self.assertIn('aad', str(cm.exception))
+
+        # The restriction also applies after parsing a JSON token.
+        parsed = jwe.JWE()
+        parsed.deserialize(token)
+        with self.assertRaises(jwe.InvalidJWEOperation):
+            parsed.serialize(compact=True)
+
+    def test_compact_rejected_with_shared_unprotected_header(self):
+        e = jwe.JWE(
+            plaintext=self.payload, protected=self.protected,
+            unprotected={'jku': 'https://example.invalid/keys.jwks'},
+            recipient=self.key)
+        with self.assertRaises(jwe.InvalidJWEOperation):
+            e.serialize(compact=True)
+
+    def test_compact_rejected_with_multiple_recipients(self):
+        keys = [jwk.JWK.generate(kty='oct', size=256,
+                                 kid='multi-%d' % i)
+                for i in range(2)]
+        e = jwe.JWE(plaintext=self.payload,
+                    protected={'alg': 'A256KW', 'enc': 'A256GCM'},
+                    flattened=False)
+        for i, k in enumerate(keys):
+            e.add_recipient(k, header={'kid': 'multi-%d' % i})
+        token = e.serialize()
+        self.assertEqual(len(json_decode(token)['recipients']), 2)
+        with self.assertRaisesRegex(jwe.InvalidJWEOperation,
+                                    'Invalid number of recipients'):
+            e.serialize(compact=True)
+
+    def test_compact_roundtrip_for_plain_single_recipient(self):
+        # Regression guard: the established compact single-recipient
+        # behavior must remain unchanged.
+        e = jwe.JWE(plaintext=self.payload, protected=self.protected,
+                    recipient=self.key)
+        compact = e.serialize(compact=True)
+        self.assertEqual(len(compact.split('.')), 5)
+        d = jwe.JWE()
+        d.deserialize(compact, self.key)
+        self.assertEqual(d.payload, self.payload)
+
+
 MMA_vector_key = jwk.JWK(**E_A2_key)
 MMA_vector_ok_cek =  \
     '{"protected":"eyJlbmMiOiJBMTI4Q0JDLUhTMjU2In0",' \

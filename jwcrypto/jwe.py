@@ -76,7 +76,10 @@ class JWE:
         :param plaintext(bytes): An arbitrary plaintext to be encrypted.
         :param protected: A JSON string with the protected header.
         :param unprotected: A JSON string with the shared unprotected header.
-        :param aad(bytes): Arbitrary additional authenticated data
+        :param aad: Arbitrary additional authenticated data carried in the
+         JSON serialization ``aad`` member (RFC 7520 Section 5.10
+         convention).  ``None`` (the default) and empty values mean no
+         extra AAD; ``str`` values are encoded as UTF-8.
         :param algs: An optional list of allowed algorithms
         :param recipient: An optional, default recipient key
         :param header: An optional header for the default recipient
@@ -97,7 +100,8 @@ class JWE:
                 self.plaintext = plaintext.encode('utf-8')
         self.cek = None
         self.decryptlog = None
-        if aad:
+        aad = self._normalize_aad(aad)
+        if aad is not None:
             self.objects['aad'] = aad
         if protected:
             if isinstance(protected, dict):
@@ -183,11 +187,52 @@ class JWE:
         enc = self._jwa_enc(encname)
         return alg, enc
 
-    def _encrypt(self, alg, enc, jh):
+    @staticmethod
+    def _normalize_aad(aad):
+        """Normalize the optional Additional Authenticated Data.
+
+        Accepts ``None`` (the default), ``str`` (encoded as UTF-8) and
+        bytes-like objects (``bytes``, ``bytearray``, ``memoryview``).
+        Null and empty values are treated as the default of "no extra
+        AAD" and return ``None``.  This matches the RFC 7520 Section
+        5.10 JSON ``aad`` member convention, where only a non-empty
+        AAD contributes the ``'.' || BASE64URL(AAD)`` suffix to the
+        JWE authenticated data.
+
+        :raises TypeError: if ``aad`` has an unsupported type.
+        """
+        if aad is None:
+            return None
+        if isinstance(aad, str):
+            aad = aad.encode('utf-8')
+        elif isinstance(aad, (bytearray, memoryview)):
+            aad = bytes(aad)
+        elif not isinstance(aad, bytes):
+            raise TypeError(
+                'aad must be bytes, bytearray, memoryview or str')
+        if not aad:
+            return None
+        return aad
+
+    def _build_aad(self):
+        """Build the AAD fed to the content encryption algorithm.
+
+        The value is
+        ``ASCII(BASE64URL(UTF8(JWE Protected Header)))`` and, when a
+        non-empty JSON ``aad`` member is present, the additional
+        ``'.' || BASE64URL(aad)`` component defined by RFC 7520
+        Section 5.10.  Because the resulting bytes are authenticated by
+        the content encryption tag, any modification of the JSON AAD
+        (or of the protected header) causes decryption to fail.
+        """
         aad = base64url_encode(self.objects.get('protected', ''))
-        if 'aad' in self.objects:
-            aad += '.' + base64url_encode(self.objects['aad'])
-        aad = aad.encode('utf-8')
+        extra_aad = self.objects.get('aad')
+        if extra_aad:
+            aad += '.' + base64url_encode(extra_aad)
+        return aad.encode('utf-8')
+
+    def _encrypt(self, alg, enc, jh):
+        aad = self._build_aad()
 
         compress = jh.get('zip', None)
         if compress == 'DEF':
@@ -370,10 +415,7 @@ class JWE:
         alg = self._jwa_keymgmt(jh.get('alg', None))
         enc = self._jwa_enc(jh.get('enc', None))
 
-        aad = base64url_encode(self.objects.get('protected', ''))
-        if 'aad' in self.objects:
-            aad += '.' + base64url_encode(self.objects['aad'])
-        aad = aad.encode('utf-8')
+        aad = self._build_aad()
 
         if isinstance(key, JWKSet):
             keys = key
@@ -517,8 +559,12 @@ class JWE:
                     o['protected'] = p.decode('utf-8')
                 if 'unprotected' in djwe:
                     o['unprotected'] = json_encode(djwe['unprotected'])
-                if 'aad' in djwe:
-                    o['aad'] = base64url_decode(djwe['aad'])
+                if 'aad' in djwe and djwe['aad'] is not None:
+                    # A null or empty "aad" member is equivalent to the
+                    # parameter being absent (no extra AAD component).
+                    aad_bytes = base64url_decode(djwe['aad'])
+                    if aad_bytes:
+                        o['aad'] = aad_bytes
                 if 'recipients' in djwe:
                     o['recipients'] = []
                     for rec in djwe['recipients']:
