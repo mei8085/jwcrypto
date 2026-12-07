@@ -3,6 +3,7 @@
 import zlib
 
 from jwcrypto import common
+from jwcrypto import jwa
 from jwcrypto.common import InvalidJWSEHeader
 from jwcrypto.common import JWKeyNotFound
 from jwcrypto.common import JWSEHeaderParameter, JWSEHeaderRegistry
@@ -18,6 +19,77 @@ default_max_compressed_size = 256 * 1024
 default_max_plaintext_size = 100 * 1024 * 1024
 # Limit the number of recipients accepted in one decrypt() call.
 default_max_recipients = 10
+
+# Total PBKDF2 iteration budget allowed for all password-derived key
+# derivations performed by a single decrypt() call (across every
+# recipient and every key tried in a JWKSet).
+#
+# ``None`` (the default) disables the aggregate budget: only the
+# per-derivation ``jwa.default_max_pbkdf2_iterations`` cap applies and
+# behavior is unchanged from previous releases.  Set this to a
+# non-negative integer to protect against denial-of-service tokens that
+# force many high-iteration PBES2 derivations in one request (multiple
+# recipients and/or a key set containing several password-derived
+# keys).  A budget of ``0`` forbids every PBKDF2 derivation.
+#
+# The budget is checked immediately before each PBKDF2 derivation is
+# started and accumulated by the derivation's p2c iteration count; when
+# the remaining budget is smaller than the next derivation's p2c the
+# derivation is not started and decrypt() raises
+# InvalidJWEDecryptionBudget, which is distinct from key mismatch
+# (InvalidJWEData) and from a missing key (JWKeyNotFound).
+default_max_pbkdf2_iterations_budget = None
+
+# Alternative names accepted for the same single global configuration
+# point (kept for convenience and backwards compatibility with code
+# that prefers the shorter "budget" naming).
+default_pbkdf2_iteration_budget = None
+default_max_pbkdf2_budget = None
+
+# Names under which the aggregate budget setting may be configured on
+# the jwe or jwa module (checked in order, first non-None value wins).
+_PBKDF2_BUDGET_SETTING_NAMES = (
+    'default_max_pbkdf2_iterations_budget',
+    'default_pbkdf2_iteration_budget',
+    'default_max_pbkdf2_budget',
+    'default_max_pbkdf2_iterations_total',
+    'default_pbkdf2_iterations_budget',
+    'default_max_derivation_iterations_budget',
+)
+
+
+def _resolve_pbkdf2_iteration_budget(override=None):
+    """Return the configured per-decrypt PBKDF2 iteration budget.
+
+    An explicit per-call ``override`` wins; otherwise the module-level
+    configuration globals are consulted at call time so that changing
+    the setting between requests takes effect immediately.  The same
+    candidate names are also looked up on :mod:`jwcrypto.jwa`, where the
+    per-derivation ``default_max_pbkdf2_iterations`` cap lives.
+    """
+    if override is not None:
+        limit = override
+    else:
+        limit = None
+        for namespace in (globals(), vars(jwa)):
+            for name in _PBKDF2_BUDGET_SETTING_NAMES:
+                value = namespace.get(name)
+                if value is not None:
+                    limit = value
+                    break
+            if limit is not None:
+                break
+    if limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError(
+                'PBKDF2 iteration budget must be a non-negative '
+                'integer or None, got %r' % (limit,))
+        if limit < 0:
+            raise ValueError(
+                'PBKDF2 iteration budget must be a non-negative '
+                'integer or None, got %r' % (limit,))
+    return limit
+
 
 # RFC 7516 - 4.1
 # name: (description, supported?)
@@ -60,6 +132,11 @@ InvalidJWEData = common.InvalidJWEData
 InvalidJWEKeyLength = common.InvalidJWEKeyLength
 InvalidJWEKeyType = common.InvalidJWEKeyType
 InvalidJWEOperation = common.InvalidJWEOperation
+InvalidJWEDecryptionBudget = common.InvalidJWEDecryptionBudget
+# Descriptive aliases for the budget exhaustion error.
+JWEDecryptionBudgetExceeded = common.JWEDecryptionBudgetExceeded
+InvalidJWEPBKDF2Budget = common.InvalidJWEPBKDF2Budget
+PBKDF2IterationBudgetExceeded = common.PBKDF2IterationBudgetExceeded
 
 
 class JWE:
@@ -97,6 +174,7 @@ class JWE:
                 self.plaintext = plaintext.encode('utf-8')
         self.cek = None
         self.decryptlog = None
+        self._pbkdf2_budget_tracker = None
         if aad:
             self.objects['aad'] = aad
         if protected:
@@ -393,6 +471,10 @@ class JWE:
                                                 self.objects['tag'])
                     self.decryptlog.append("Success")
                     break
+                except InvalidJWEDecryptionBudget:
+                    # An exhausted work budget must abort the whole
+                    # decryption, not be recorded as a failed key match.
+                    raise
                 except Exception as e:  # pylint: disable=broad-except
                     keyid = k.get('kid', k.thumbprint())
                     self.decryptlog.append('Key [{}] failed: [{}]'.format(
@@ -425,7 +507,7 @@ class JWE:
         else:
             raise ValueError('Unknown compression')
 
-    def decrypt(self, key, max_plaintext=0):
+    def decrypt(self, key, max_plaintext=0, pbkdf2_budget=None):
         """Decrypt a JWE token.
 
         :param key: The (:class:`jwcrypto.jwk.JWK`) decryption key.
@@ -436,11 +518,21 @@ class JWE:
          the library default applies. Application writers are recommended
          to set a limit here if they know what is the max plaintext size
          for their application.
+        :param pbkdf2_budget: Optional total PBKDF2 iteration budget for
+         this single decryption call, overriding the
+         :data:`default_max_pbkdf2_iterations_budget` setting. ``None``
+         (default) uses the module-wide setting; a non-negative integer
+         caps the sum of the p2c counts of all PBES2 derivations started
+         by this call (``0`` forbids them all). When the budget is
+         exhausted the next derivation is not started and
+         :class:`InvalidJWEDecryptionBudget` is raised.
 
         :raises InvalidJWEOperation: if the key is not a JWK object.
         :raises InvalidJWEData: if the ciphertext can't be decrypted or
          the object is otherwise malformed.
         :raises JWKeyNotFound: if key is a JWKSet and the key is not found.
+        :raises InvalidJWEDecryptionBudget: if the configured total
+         PBKDF2 iteration budget would be exceeded.
         """
 
         self.plaintext = None
@@ -452,34 +544,64 @@ class JWE:
         self.decryptlog = []
         missingkey = False
 
-        if 'recipients' in self.objects:
-            if len(self.objects['recipients']) > default_max_recipients:
-                raise InvalidJWEData(
-                    'Too many recipients (%d)' %
-                    len(self.objects['recipients']))
-            for rec in self.objects['recipients']:
+        budget_limit = _resolve_pbkdf2_iteration_budget(pbkdf2_budget)
+        budget, budget_token = (
+            jwa.activate_pbkdf2_iteration_budget(budget_limit))
+        self._pbkdf2_budget_tracker = budget
+        try:
+            if 'recipients' in self.objects:
+                if len(self.objects['recipients']) > \
+                        default_max_recipients:
+                    raise InvalidJWEData(
+                        'Too many recipients (%d)' %
+                        len(self.objects['recipients']))
+                for rec in self.objects['recipients']:
+                    try:
+                        self._decrypt(key, rec,
+                                      max_plaintext=max_plaintext)
+                        # Stop after the first successful recipient.
+                        if self.plaintext is not None:
+                            break
+                    except InvalidJWEDecryptionBudget:
+                        # Budget exhaustion aborts the whole call; it must
+                        # not be turned into a key-match failure below.
+                        raise
+                    except Exception as e:  # pylint: disable=broad-except
+                        if isinstance(e, JWKeyNotFound):
+                            missingkey = True
+                        self.decryptlog.append('Failed: [%s]' % repr(e))
+            else:
                 try:
-                    self._decrypt(key, rec, max_plaintext=max_plaintext)
-                    # Stop after the first successful recipient.
-                    if self.plaintext is not None:
-                        break
+                    self._decrypt(key, self.objects,
+                                  max_plaintext=max_plaintext)
+                except InvalidJWEDecryptionBudget:
+                    raise
                 except Exception as e:  # pylint: disable=broad-except
                     if isinstance(e, JWKeyNotFound):
                         missingkey = True
                     self.decryptlog.append('Failed: [%s]' % repr(e))
-        else:
-            try:
-                self._decrypt(key, self.objects, max_plaintext=max_plaintext)
-            except Exception as e:  # pylint: disable=broad-except
-                if isinstance(e, JWKeyNotFound):
-                    missingkey = True
-                self.decryptlog.append('Failed: [%s]' % repr(e))
 
-        if not self.plaintext:
-            if missingkey:
-                raise JWKeyNotFound("Key Not found in JWKSet")
-            raise InvalidJWEData('No recipient matched the provided '
-                                 'key' + repr(self.decryptlog))
+            if not self.plaintext:
+                if missingkey:
+                    raise JWKeyNotFound("Key Not found in JWKSet")
+                raise InvalidJWEData('No recipient matched the provided '
+                                     'key' + repr(self.decryptlog))
+        finally:
+            jwa.deactivate_pbkdf2_iteration_budget(budget_token)
+
+    @property
+    def pbkdf2_iterations_used(self):
+        """PBKDF2 iterations consumed by the last ``decrypt()`` call.
+
+        This is the sum of the p2c counts of the PBES2 derivations that
+        were actually started during the most recent decryption. It is
+        mainly useful together with
+        :data:`default_max_pbkdf2_iterations_budget` for observability.
+        """
+        tracker = self._pbkdf2_budget_tracker
+        if tracker is None:
+            return 0
+        return tracker.used
 
     def deserialize(self, raw_jwe, key=None):
         """Deserialize a JWE token.

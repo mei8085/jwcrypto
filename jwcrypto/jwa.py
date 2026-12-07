@@ -1,5 +1,6 @@
 # Copyright (C) 2016 JWCrypto Project Contributors - see LICENSE file
 
+import contextvars
 import os
 import struct
 import warnings
@@ -21,6 +22,7 @@ from cryptography.hazmat.primitives.padding import PKCS7
 from jwcrypto.common import InvalidCEKeyLength
 from jwcrypto.common import InvalidJWAAlgorithm
 from jwcrypto.common import InvalidJWEData
+from jwcrypto.common import InvalidJWEDecryptionBudget
 from jwcrypto.common import InvalidJWEKeyLength
 from jwcrypto.common import InvalidJWEKeyType
 from jwcrypto.common import InvalidJWEOperation
@@ -69,6 +71,68 @@ function's output, as recommended by RFC 7518.
 This can be disabled for compatibility with legacy or non-compliant systems
 that use shorter keys.
 """
+
+
+class PBKDF2IterationBudget:
+    """Accumulates PBKDF2 iterations for one ``JWE.decrypt()`` call.
+
+    A fresh instance is created for every decryption and stored in a
+    :class:`contextvars.ContextVar` so that the budget is shared across
+    all recipients and all keys of a ``JWKSet`` tried by that single
+    decryption, while remaining isolated between concurrent calls in
+    different threads or async tasks.
+
+    ``limit`` of ``None`` means no aggregate cap is enforced; iterations
+    are still counted for observability.
+    """
+
+    __slots__ = ('limit', 'used')
+
+    def __init__(self, limit=None):
+        self.limit = limit
+        self.used = 0
+
+    def charge(self, iterations):
+        """Account for a PBKDF2 derivation about to run.
+
+        Raises :class:`InvalidJWEDecryptionBudget` (without mutating the
+        used counter) when starting this derivation would exceed the
+        configured total.  In that case the caller must not run the
+        derivation.
+        """
+        if not isinstance(iterations, int):
+            # Invalid p2c values are rejected by the regular header and
+            # per-derivation validation before any derivation is run.
+            return
+        if isinstance(iterations, bool) or iterations <= 0:
+            return
+        if self.limit is not None and self.used + iterations > self.limit:
+            raise InvalidJWEDecryptionBudget(
+                used=self.used, requested=iterations, limit=self.limit)
+        self.used += iterations
+
+
+# The active per-decryption budget, or None when no JWE.decrypt() call is
+# in progress on the current context.
+_pbkdf2_iteration_budget_var = contextvars.ContextVar(
+    'jwcrypto_pbkdf2_iteration_budget', default=None)
+
+
+def activate_pbkdf2_iteration_budget(limit=None):
+    """Create and activate a budget for one JWE decrypt() call.
+
+    Returns a ``(budget, token)`` pair.  The budget is visible to the
+    PBKDF2 derivation code in the current context until
+    :func:`deactivate_pbkdf2_iteration_budget` is called with the token.
+    """
+    budget = PBKDF2IterationBudget(limit)
+    token = _pbkdf2_iteration_budget_var.set(budget)
+    return budget, token
+
+
+def deactivate_pbkdf2_iteration_budget(token):
+    """Restore the PBKDF2 budget context active before activation."""
+    _pbkdf2_iteration_budget_var.reset(token)
 
 
 class JWAAlgorithm(metaclass=ABCMeta):
@@ -669,6 +733,13 @@ class _Pbes2HsAesKw(_RawKeyMgmt):
 
         kdf = PBKDF2HMAC(algorithm=hashalg, length=_inbytes(self.keysize),
                          salt=salt, iterations=p2c, backend=self.backend)
+        budget = _pbkdf2_iteration_budget_var.get()
+        if budget is not None:
+            # Charge only now, after every validation that can reject the
+            # parameters, so the counter tracks derivations that actually
+            # start.  A raised budget error prevents kdf.derive() below
+            # from running.
+            budget.charge(p2c)
         rk = kdf.derive(plain)
         if _bitsize(rk) != self.keysize:
             raise InvalidJWEKeyLength(self.keysize, len(rk))

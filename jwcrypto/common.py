@@ -179,6 +179,45 @@ class JWKeyNotFound(JWException):
         super(JWKeyNotFound, self).__init__(msg)
 
 
+class InvalidJWEDecryptionBudget(JWException):
+    """A JWE decryption exceeded its password-derivation work budget.
+
+    This exception is raised when the total number of PBKDF2 iterations
+    that would be required by the next key derivation in a single
+    ``JWE.decrypt()`` call would exceed the configured
+    ``default_max_pbkdf2_iterations_budget`` (or the per-call budget
+    override).  The derivation that would have crossed the budget is
+    never started, and the whole decryption aborts immediately.
+
+    It is intentionally a distinct exception type so that callers can
+    tell a workload-budget rejection apart from a plain key mismatch
+    (``InvalidJWEData``) or a missing key in a ``JWKSet``
+    (``JWKeyNotFound``).
+    """
+
+    def __init__(self, message=None, used=None, requested=None, limit=None):
+        self.used = used
+        self.requested = requested
+        self.limit = limit
+        if message is None:
+            if used is not None and requested is not None and \
+                    limit is not None:
+                message = (
+                    'PBKDF2 iteration budget exceeded: %d iterations '
+                    'already consumed, the next derivation needs %d '
+                    'but the budget is %d' % (used, requested, limit))
+            else:
+                message = 'PBKDF2 iteration budget exceeded'
+        super(InvalidJWEDecryptionBudget, self).__init__(message)
+
+
+# Descriptive aliases for callers that prefer the "exceeded"/"budget"
+# naming; all refer to the same distinct exception type.
+JWEDecryptionBudgetExceeded = InvalidJWEDecryptionBudget
+InvalidJWEPBKDF2Budget = InvalidJWEDecryptionBudget
+PBKDF2IterationBudgetExceeded = InvalidJWEDecryptionBudget
+
+
 # JWSE Header Registry definitions
 
 # RFC 7515 - 9.1: JSON Web Signature and Encryption Header Parameters Registry

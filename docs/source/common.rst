@@ -39,3 +39,7 @@ Exceptions
 
 .. autoclass:: jwcrypto.common.JWKeyNotFound
    :show-inheritance:
+
+.. autoclass:: jwcrypto.common.InvalidJWEDecryptionBudget
+   :members:
+   :show-inheritance:

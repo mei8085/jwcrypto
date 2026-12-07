@@ -1992,6 +1992,180 @@ class TestJWE(unittest.TestCase):
         b.decrypt(key_pbes)
         self.assertEqual(b.payload, payload)
 
+    def test_decrypt_pbkdf2_iteration_budget_per_call(self):
+        payload = b'pbkdf2-budget-per-call'
+        good_pw = jwk.JWK.from_password('budget-good-password')
+        bad_pw = jwk.JWK.from_password('budget-bad-password')
+
+        enc = jwe.JWE(plaintext=payload,
+                      protected={'enc': 'A128GCM'},
+                      flattened=False)
+        # First recipient is encrypted with a non-matching password, so its
+        # derivation is spent before the valid second recipient.
+        enc.add_recipient(
+            bad_pw,
+            header={'alg': 'PBES2-HS256+A128KW', 'p2c': 100,
+                    'p2s': base64url_encode(b'1' * 16)})
+        enc.add_recipient(
+            good_pw,
+            header={'alg': 'PBES2-HS256+A128KW', 'p2c': 100,
+                    'p2s': base64url_encode(b'2' * 16)})
+        token = enc.serialize()
+
+        # Budget unset: both derivations run and decryption succeeds.
+        self.assertIsNone(jwe.default_max_pbkdf2_iterations_budget)
+        check = jwe.JWE()
+        check.deserialize(token)
+        check.decrypt(good_pw)
+        self.assertEqual(check.payload, payload)
+        self.assertEqual(check.pbkdf2_iterations_used, 200)
+
+        # A budget exactly covering both derivations succeeds.
+        check2 = jwe.JWE()
+        check2.deserialize(token)
+        check2.decrypt(good_pw, pbkdf2_budget=200)
+        self.assertEqual(check2.payload, payload)
+        self.assertEqual(check2.pbkdf2_iterations_used, 200)
+
+        # A budget covering only the first derivation blocks the second
+        # derivation before it starts and raises a distinct error.
+        check3 = jwe.JWE()
+        check3.deserialize(token)
+        with self.assertRaises(
+                jwe.InvalidJWEDecryptionBudget) as ctx:
+            check3.decrypt(good_pw, pbkdf2_budget=150)
+        self.assertIn('budget', str(ctx.exception))
+        self.assertEqual(check3.pbkdf2_iterations_used, 100)
+        self.assertNotIsInstance(ctx.exception, JWKeyNotFound)
+        self.assertNotIsInstance(ctx.exception, jwe.InvalidJWEData)
+        # The "exceeded" alias names the same exception type.
+        self.assertIs(jwe.JWEDecryptionBudgetExceeded,
+                      jwe.InvalidJWEDecryptionBudget)
+
+        # A budget smaller than the first derivation aborts immediately;
+        # no PBKDF2 derivation is started and the counter stays at zero.
+        check4 = jwe.JWE()
+        check4.deserialize(token)
+        with self.assertRaisesRegex(
+                jwe.InvalidJWEDecryptionBudget,
+                'PBKDF2 iteration budget exceeded'):
+            check4.decrypt(good_pw, pbkdf2_budget=50)
+        self.assertEqual(check4.pbkdf2_iterations_used, 0)
+
+        # Budget zero forbids every derivation.
+        check5 = jwe.JWE()
+        check5.deserialize(token)
+        with self.assertRaises(jwe.InvalidJWEDecryptionBudget):
+            check5.decrypt(good_pw, pbkdf2_budget=0)
+        self.assertEqual(check5.pbkdf2_iterations_used, 0)
+
+    def test_decrypt_pbkdf2_iteration_budget_global(self):
+        # Attack-shaped token: several PBES2 recipients, each declaring
+        # a high p2c and carrying no kid, decrypted against a JWKSet with
+        # several password-derived keys. Without an aggregate budget the
+        # gateway would run recipients x keys derivations in one call.
+        p2c = 512
+        n_recipients = 4
+        n_keys = 5
+        enc = jwe.JWE(plaintext=b'pbkdf2-budget-global',
+                      protected={'enc': 'A128GCM'},
+                      flattened=False)
+        for i in range(n_recipients):
+            enc.add_recipient(
+                jwk.JWK.from_password('attacker-password-%d' % i),
+                header={'alg': 'PBES2-HS256+A128KW', 'p2c': p2c,
+                        'p2s': base64url_encode(bytes([i + 1]) * 16)})
+        token = enc.serialize()
+
+        keyset = jwk.JWKSet()
+        for i in range(n_keys):
+            keyset.add(jwk.JWK.from_password('gateway-secret-%d' % i))
+
+        old_budget = jwe.default_max_pbkdf2_iterations_budget
+        old_alias = jwe.default_pbkdf2_iteration_budget
+        try:
+            # A tight global budget stops the amplification at the first
+            # derivation and raises the dedicated error.
+            jwe.default_max_pbkdf2_iterations_budget = 10
+            check = jwe.JWE()
+            check.deserialize(token)
+            with self.assertRaises(jwe.InvalidJWEDecryptionBudget):
+                check.decrypt(keyset)
+            self.assertEqual(check.pbkdf2_iterations_used, 0)
+
+            # The same single setting covers the deserialize(key=) entry.
+            check2 = jwe.JWE()
+            with self.assertRaises(jwe.InvalidJWEDecryptionBudget):
+                check2.deserialize(token, keyset)
+
+            # It also covers the JWT entry point.
+            compact = jwe.JWE(
+                plaintext=b'jwt-pbkdf2-budget',
+                protected={'alg': 'PBES2-HS256+A128KW',
+                           'enc': 'A128GCM', 'p2c': 200,
+                           'p2s': base64url_encode(b'j' * 16)})
+            jwt_pw = jwk.JWK.from_password('jwt-budget-password')
+            compact.add_recipient(jwt_pw)
+            compact_token = compact.serialize(compact=True)
+            with self.assertRaises(jwe.InvalidJWEDecryptionBudget):
+                jwt.JWT(jwt=compact_token, key=jwt_pw,
+                        expected_type='JWE')
+
+            # With a budget large enough for every attempted derivation,
+            # the normal key-set failure classification is preserved.
+            jwe.default_max_pbkdf2_iterations_budget = \
+                n_recipients * n_keys * p2c + 1
+            check3 = jwe.JWE()
+            check3.deserialize(token)
+            with self.assertRaises(JWKeyNotFound):
+                check3.decrypt(keyset)
+            self.assertEqual(check3.pbkdf2_iterations_used,
+                             n_recipients * n_keys * p2c)
+
+            # The shorter alias global name is honored as well.
+            jwe.default_max_pbkdf2_iterations_budget = None
+            jwe.default_pbkdf2_iteration_budget = 10
+            check4 = jwe.JWE()
+            check4.deserialize(token)
+            with self.assertRaises(jwe.InvalidJWEDecryptionBudget):
+                check4.decrypt(keyset)
+        finally:
+            jwe.default_max_pbkdf2_iterations_budget = old_budget
+            jwe.default_pbkdf2_iteration_budget = old_alias
+
+        # With the budget unset the attack-shaped token keeps the exact
+        # historical error type and runs all derivations.
+        check5 = jwe.JWE()
+        check5.deserialize(token)
+        with self.assertRaises(JWKeyNotFound):
+            check5.decrypt(keyset)
+        self.assertEqual(check5.pbkdf2_iterations_used,
+                         n_recipients * n_keys * p2c)
+
+    def test_decrypt_pbkdf2_budget_ignores_non_pbes2(self):
+        # A tiny budget must not interfere with algorithms that do not
+        # perform PBKDF2 derivations.
+        aes_key = jwk.JWK.generate(kty='oct', size=256)
+        enc = jwe.JWE(plaintext=b'no-pbkdf2',
+                      protected={'enc': 'A256GCM'},
+                      flattened=False)
+        for i in range(jwe.default_max_recipients):
+            enc.add_recipient(
+                aes_key,
+                header={'alg': 'A256KW', 'kid': str(i)})
+        token = enc.serialize()
+
+        old_budget = jwe.default_max_pbkdf2_iterations_budget
+        try:
+            jwe.default_max_pbkdf2_iterations_budget = 1
+            check = jwe.JWE()
+            check.deserialize(token)
+            check.decrypt(aes_key)
+            self.assertEqual(check.payload, b'no-pbkdf2')
+            self.assertEqual(check.pbkdf2_iterations_used, 0)
+        finally:
+            jwe.default_max_pbkdf2_iterations_budget = old_budget
+
     def test_jwe_zip_in_unprotected_header(self):
         payload = b'test-zip'
         key = jwk.JWK.generate(kty='oct', size=128)

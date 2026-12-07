@@ -19,6 +19,14 @@ Variables
 
 .. autodata:: jwcrypto.jwe.default_allowed_algs
 
+.. autodata:: jwcrypto.jwe.default_max_recipients
+
+.. autodata:: jwcrypto.jwe.default_max_compressed_size
+
+.. autodata:: jwcrypto.jwe.default_max_plaintext_size
+
+.. autodata:: jwcrypto.jwe.default_max_pbkdf2_iterations_budget
+
 Exceptions
 ----------
 
@@ -27,6 +35,10 @@ Exceptions
    :show-inheritance:
 
 .. autoclass:: jwcrypto.jwe.InvalidJWEData
+   :members:
+   :show-inheritance:
+
+.. autoclass:: jwcrypto.jwe.InvalidJWEDecryptionBudget
    :members:
    :show-inheritance:
 
@@ -41,6 +53,41 @@ Exceptions
 .. autoclass:: jwcrypto.jwe.InvalidCEKeyLength
    :members:
    :show-inheritance:
+
+PBKDF2 work budget
+~~~~~~~~~~~~~~~~~~
+
+Tokens using the ``PBES2-HS*+A*KW`` algorithms force a PBKDF2 key
+derivation whose cost is controlled by the recipient's ``p2c`` header
+parameter.  A token with multiple recipients, or a ``JWKSet`` containing
+several password-derived keys, can therefore trigger many expensive
+derivations in a single ``decrypt()`` call even when none of the keys
+matches.
+
+Besides the per-derivation cap
+:data:`jwcrypto.jwa.default_max_pbkdf2_iterations`, applications can set
+a single aggregate budget covering *all* PBKDF2 derivations performed by
+one decryption (across every recipient and every key in a key set).  The
+setting is a module global, so it applies to every decryption entry
+point (``JWE.decrypt``, ``JWE.deserialize(token, key=...)`` and
+``JWT`` decryption)::
+
+    from jwcrypto import jwe
+
+    # At most 200000 PBKDF2 iterations total per decrypt() call.
+    # None (the default) disables the aggregate budget.
+    jwe.default_max_pbkdf2_iterations_budget = 200000
+
+The budget is accumulated immediately before each derivation starts,
+using that derivation's ``p2c`` count.  When the remaining budget is
+smaller than the next derivation, that derivation is not started and
+``InvalidJWEDecryptionBudget`` is raised, aborting the whole
+decryption.  This error type is distinct from ``InvalidJWEData`` (key
+mismatch) and ``JWKeyNotFound`` (no matching key in a ``JWKSet``), so
+gateways can classify and log budget rejections separately.  A
+per-call override is also available via
+``JWE.decrypt(key, pbkdf2_budget=...)``.
+
 
 Registries
 ----------
